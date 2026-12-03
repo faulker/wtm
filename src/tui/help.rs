@@ -318,7 +318,7 @@ pub const WORKTREE_COMMITS: &[Binding] = &[
     both(
         "u",
         "undo commit",
-        "undo the highlighted commit: revert it (a new commit that reverses it, safe on a pushed branch) or reset the branch back to it, keeping or discarding the changes",
+        "undo the highlighted commit: revert it (a new commit that reverses it, safe on a pushed branch), reset the branch back to it keeping or discarding the changes, or uncommit it so its changes become uncommitted work",
     ),
     both(
         "c",
@@ -399,7 +399,7 @@ pub const DIFF: &[Binding] = &[
     both("c", "commit", "commit the marked files"),
     both("p", "pull", "pull (fast-forward) this worktree"),
     both("⇧P", "push", "push this worktree"),
-    both("s", "stash file", "stash the highlighted file"),
+    both("s", "stash file", "stash the highlighted file (asks for a stash name first)"),
     both("⇧S", "stash marked", "stash every marked file"),
     both(
         "u",
@@ -518,7 +518,7 @@ pub const WORKTREE_LOG: &[Binding] = &[
     both(
         "u",
         "undo commit",
-        "undo the highlighted commit: revert it (a new commit that reverses it, leaving history and any push intact) or reset the branch back to it, choosing whether the dropped commits' changes stay in your working tree",
+        "undo the highlighted commit: revert it (a new commit that reverses it, leaving history and any push intact) reset the branch back to it, choosing whether the dropped commits' changes stay in your working tree, or uncommit it so its changes become uncommitted work",
     ),
     both("g", "top", "jump to the newest commit"),
     both("q", "back", "back to the worktree list"),

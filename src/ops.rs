@@ -2193,6 +2193,20 @@ pub fn reset_to_commit(
     })
 }
 
+/// Removes `commit`, and every commit after it, from the branch checked out
+/// in the worktree named `target`, keeping all of their changes as
+/// uncommitted (unstaged) work. This is a mixed reset to the commit's parent,
+/// so like [`reset_to_commit`] it rewrites history. Refuses on a root commit,
+/// which has no parent to move back to.
+pub fn uncommit(ctx: &Ctx, target: &str, commit: &str) -> Result<UndoOutcome> {
+    let info = find(ctx, target)?.ok_or_else(|| not_found(ctx, target))?;
+    let parent = format!("{commit}^");
+    if git::run(Path::new(&info.path), &["rev-parse", "--verify", "--quiet", &parent]).is_err() {
+        bail!("can't uncommit the first commit in the repository: it has no parent to go back to");
+    }
+    reset_to_commit(ctx, target, &parent, git::ResetMode::Mixed)
+}
+
 /// Merges local branch `source_branch` into the branch checked out in the
 /// worktree named `target`, running the merge inside that worktree. `no_ff`
 /// forces a merge commit even when a fast-forward would do. On a conflict the
@@ -4284,6 +4298,65 @@ mod tests {
             "{err:#}"
         );
         assert_ne!(git::rev_parse(&a, "HEAD").unwrap(), off_branch);
+    }
+
+    /// Uncommitting HEAD moves the branch to its parent and leaves the
+    /// commit's change in the working tree, unstaged.
+    #[test]
+    fn uncommit_head_keeps_its_changes() {
+        let (_tmp, ctx) = temp_ctx();
+        let path = make_worktree(&ctx, "feature");
+        let base = git::rev_parse(&path, "HEAD").unwrap();
+        std::fs::write(path.join("f.txt"), "one\n").unwrap();
+        git(&path, &["add", "f.txt"]);
+        git(&path, &["commit", "-m", "add f"]);
+        let head = git::rev_parse(&path, "HEAD").unwrap();
+
+        match uncommit(&ctx, "feature", &head).unwrap() {
+            UndoOutcome::Reset { dropped, .. } => assert_eq!(dropped, 1),
+            other => panic!("expected a reset, got {other:?}"),
+        }
+        assert_eq!(git::rev_parse(&path, "HEAD").unwrap(), base);
+        assert_eq!(std::fs::read_to_string(path.join("f.txt")).unwrap(), "one\n");
+        let status = git::status(&path).unwrap();
+        assert!(
+            status.iter().any(|e| e.path == "f.txt" && e.code.starts_with('?')),
+            "the file is back as uncommitted, unstaged work: {status:?}"
+        );
+    }
+
+    /// Uncommitting an older commit also removes the ones after it, keeping
+    /// all of their changes.
+    #[test]
+    fn uncommit_older_commit_removes_later_ones_too() {
+        let (_tmp, ctx) = temp_ctx();
+        let path = make_worktree(&ctx, "feature");
+        let base = git::rev_parse(&path, "HEAD").unwrap();
+        std::fs::write(path.join("f.txt"), "one\n").unwrap();
+        git(&path, &["add", "f.txt"]);
+        git(&path, &["commit", "-m", "first"]);
+        let first = git::rev_parse(&path, "HEAD").unwrap();
+        std::fs::write(path.join("f.txt"), "two\n").unwrap();
+        git(&path, &["commit", "-am", "second"]);
+
+        match uncommit(&ctx, "feature", &first).unwrap() {
+            UndoOutcome::Reset { dropped, .. } => assert_eq!(dropped, 2),
+            other => panic!("expected a reset, got {other:?}"),
+        }
+        assert_eq!(git::rev_parse(&path, "HEAD").unwrap(), base);
+        assert_eq!(std::fs::read_to_string(path.join("f.txt")).unwrap(), "two\n");
+    }
+
+    /// The root commit has no parent, so it can't be uncommitted.
+    #[test]
+    fn uncommit_refuses_the_root_commit() {
+        let (_tmp, ctx) = temp_ctx();
+        let path = make_worktree(&ctx, "feature");
+        let root = git::run(&path, &["rev-list", "--max-parents=0", "HEAD"]).unwrap();
+        let before = git::rev_parse(&path, "HEAD").unwrap();
+        let err = uncommit(&ctx, "feature", root.trim()).unwrap_err();
+        assert!(format!("{err:#}").contains("first commit"), "{err:#}");
+        assert_eq!(git::rev_parse(&path, "HEAD").unwrap(), before);
     }
 
     /// Branch list carries the same base flags as worktree list.

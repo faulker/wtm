@@ -726,6 +726,9 @@ pub enum ModalAction {
     BranchDelete(BranchDeleteTarget),
     /// Drop the stash entry `index` on `name` (option 0 confirms).
     StashDrop { name: String, index: Option<u32> },
+    /// Stash the single file `path` in worktree `name`, using the submitted
+    /// text as the stash message (empty means git's default message).
+    StashFile { name: String, path: String },
     /// Abort the in-progress operation in the conflict resolver (option 0).
     ResolverAbort,
     /// A newer wtm is published: option 0 installs it and restarts, 1 postpones
@@ -3148,10 +3151,10 @@ impl App {
             }
             ModalAction::UndoCommitKind { name, hash, label } => {
                 if let ModalResult::Confirmed(idx) = result {
-                    if idx == 0 {
-                        self.open_undo_revert_modal(name, hash, label);
-                    } else {
-                        self.open_undo_reset_modal(name, hash, label);
+                    match idx {
+                        0 => self.open_undo_revert_modal(name, hash, label),
+                        1 => self.open_undo_reset_modal(name, hash, label),
+                        _ => self.run_uncommit(name, hash, label),
                     }
                 }
             }
@@ -3182,6 +3185,11 @@ impl App {
                             ModalAction::IgnoreCustom,
                         ),
                     }
+                }
+            }
+            ModalAction::StashFile { name, path } => {
+                if let ModalResult::Submitted(message) = result {
+                    self.stash_file(name, path, message);
                 }
             }
             ModalAction::IgnoreCustom => {
@@ -3447,11 +3455,17 @@ impl App {
                  after it leaves the branch, which needs a force-push if it was shared.",
                 Style::new().dim(),
             ),
+            Line::styled(
+                "uncommit also rewrites history: this commit and any after it leave the \
+                 branch, and their changes come back as uncommitted work.",
+                Style::new().dim(),
+            ),
             Line::from(""),
         ];
         let options = vec![
             ConfirmOption::new("revert it — add a commit that undoes this one"),
             ConfirmOption::new("reset to it — drop the commits made after this one"),
+            ConfirmOption::new("uncommit it — remove it (and any after it), keep the changes"),
         ];
         self.push_confirm(
             format!("undo a commit · {name}"),
@@ -3565,6 +3579,22 @@ impl App {
             Err(e) => self.set_error(format!("{e:#}")),
         }
         let _ = label;
+    }
+
+    /// Uncommits `hash` (and any commits after it) in `name`, leaving their
+    /// changes in the working tree as uncommitted work.
+    fn run_uncommit(&mut self, name: String, hash: String, label: String) {
+        match ops::uncommit(&self.ctx, &name, &hash) {
+            Ok(ops::UndoOutcome::Reset { dropped, .. }) => {
+                self.refresh();
+                self.message = Some(format!(
+                    "uncommitted {label} in '{name}' · {dropped} commit(s) removed, \
+                     changes are in the working tree"
+                ));
+            }
+            Ok(other) => self.message = Some(format!("{other:?}")),
+            Err(e) => self.set_error(format!("{e:#}")),
+        }
     }
 
     /// Opens the undo wizard for the commit under the cursor in whichever
@@ -5347,7 +5377,7 @@ impl App {
                 if let Some(e) =
                     current_file_index(rows, *selected).and_then(|i| files.get(i).cloned())
                 {
-                    self.stash_file(e);
+                    self.open_stash_file_prompt(e.path);
                 }
             }
             KeyCode::Char('S') => self.stash_marked(),
@@ -5747,11 +5777,31 @@ impl App {
         self.sync_worktree_commits_panel();
     }
 
-    /// Stashes a single file from the Changes tab, then reloads it.
-    fn stash_file(&mut self, entry: StatusEntry) {
+    /// Asks for a stash name before stashing the single file `path` from the
+    /// Changes tab. The name is prefilled with `<branch>: <path>` (the worktree
+    /// name stands in for a detached HEAD); Enter stashes, Esc cancels.
+    fn open_stash_file_prompt(&mut self, path: String) {
         let name = self.changes.name.clone();
-        match ops::stash_push_paths(&self.ctx, &name, std::slice::from_ref(&entry.path), None) {
-            Ok(_) => self.message = Some(format!("stashed '{}'", entry.path)),
+        let branch = self
+            .worktrees
+            .iter()
+            .find(|w| w.name == name)
+            .and_then(|w| w.branch.clone())
+            .unwrap_or_else(|| name.clone());
+        self.push_prompt(
+            format!("stash '{path}' · {name}"),
+            TextInput::with_value(format!("{branch}: {path}")),
+            "stash name · Enter to stash · Esc to cancel",
+            ModalAction::StashFile { name, path },
+        );
+    }
+
+    /// Stashes the single file `path` in worktree `name` under `message`
+    /// (empty uses git's default), then reloads the Changes tab.
+    fn stash_file(&mut self, name: String, path: String, message: String) {
+        let msg = (!message.is_empty()).then_some(message.as_str());
+        match ops::stash_push_paths(&self.ctx, &name, std::slice::from_ref(&path), msg) {
+            Ok(_) => self.message = Some(format!("stashed '{path}'")),
             Err(e) => self.set_error(format!("{e:#}")),
         }
         self.refresh_diff();
@@ -11563,6 +11613,101 @@ mod tests {
         );
     }
 
+    /// `s` on a file asks for a stash name (prefilled `<branch>: <path>`)
+    /// instead of stashing at once. Esc backs out with nothing stashed; Enter
+    /// stashes just that file under the edited name.
+    #[test]
+    fn diff_view_s_prompts_for_a_stash_name_before_stashing_a_file() {
+        let (_tmp, mut app) = test_app();
+        let root = app.ctx.repo_root.clone();
+        for (name, body) in [("a.txt", "a1\n"), ("b.txt", "b1\n")] {
+            std::fs::write(root.join(name), body).unwrap();
+            git(&root, &["add", name]);
+        }
+        git(&root, &["commit", "-m", "add ab"]);
+        std::fs::write(root.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b2\n").unwrap();
+        app.refresh();
+        app.selected = 0;
+        let branch = app.worktrees[0].branch.clone().unwrap();
+
+        press(&mut app, KeyCode::Enter);
+        select_diff_file(&mut app, "a.txt");
+        press(&mut app, KeyCode::Char('s'));
+        match &app.modal {
+            Some(Modal::Prompt {
+                action: ModalAction::StashFile { path, .. },
+                input,
+                ..
+            }) => {
+                assert_eq!(path, "a.txt");
+                assert_eq!(input.trimmed(), format!("{branch}: a.txt"));
+            }
+            _ => panic!("expected the stash-name prompt"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "a2\n",
+            "nothing is stashed until the prompt is confirmed"
+        );
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+        assert!(git::stash_list(&root).unwrap().is_empty(), "Esc stashes nothing");
+
+        press(&mut app, KeyCode::Char('s'));
+        for _ in 0..format!("{branch}: a.txt").chars().count() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_str(&mut app, "my stash");
+        press(&mut app, KeyCode::Enter);
+        let stashes = git::stash_list(&root).unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert!(stashes[0].message.contains("my stash"), "{:?}", stashes[0]);
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a1\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "b2\n",
+            "only the highlighted file was stashed"
+        );
+    }
+
+    /// The undo wizard's third option uncommits the commit: the branch moves
+    /// to its parent and the change is back as uncommitted work.
+    #[test]
+    fn undo_wizard_uncommits_a_commit_from_the_log() {
+        let (_tmp, mut app) = test_app();
+        add_and_select_worktree(&mut app, "feature");
+        let path = std::path::PathBuf::from(app.worktrees[app.selected].path.clone());
+        std::fs::write(path.join("f.txt"), "one\n").unwrap();
+        git(&path, &["add", "f.txt"]);
+        git(&path, &["commit", "-m", "add f"]);
+        std::fs::write(path.join("f.txt"), "two\n").unwrap();
+        git(&path, &["commit", "-am", "change f"]);
+        let parent = git::rev_parse(&path, "HEAD~1").unwrap();
+        app.refresh();
+        app.selected = app
+            .worktrees
+            .iter()
+            .position(|w| w.name == "feature")
+            .unwrap();
+
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_none(), "uncommit runs without a follow-up");
+        assert_eq!(git::rev_parse(&path, "HEAD").unwrap(), parent);
+        assert_eq!(std::fs::read_to_string(path.join("f.txt")).unwrap(), "two\n");
+        assert!(!git::status(&path).unwrap().is_empty(), "the change is uncommitted");
+        assert!(
+            app.message.as_deref().unwrap_or("").contains("uncommitted"),
+            "{:?}",
+            app.message
+        );
+    }
+
     #[test]
     fn diff_view_shift_s_stashes_marked_files() {
         let (_tmp, mut app) = test_app();
@@ -14246,7 +14391,8 @@ mod tests {
                 let text: String = body.iter().map(|l| l.to_string()).collect();
                 assert!(text.contains("revert keeps history"), "{text}");
                 assert!(text.contains("reset rewrites history"), "{text}");
-                assert_eq!(options.len(), 2, "revert or reset, spelled out");
+                assert!(text.contains("uncommit also rewrites history"), "{text}");
+                assert_eq!(options.len(), 3, "revert, reset or uncommit, spelled out");
             }
             _ => panic!("expected the undo wizard"),
         }

@@ -271,7 +271,7 @@ The Changes tab is folded away while this layout is on (it's already on screen).
 
 `Enter` on a worktree opens the Changes tab. Files are grouped under their folders on the left (`[x]`/`[ ]`/`[~]` shows how much of a folder is marked), and the selected file's diff is syntax-highlighted on the right (`⇧←`/`⇧→` or `H`/`L` scroll it horizontally; `⇧↑`/`⇧↓` or `J`/`K` scroll vertically). Diffs load in the background, so switching files never freezes the UI. New files inside brand-new folders are listed too. Updates live as files change; `r` refreshes now. `t` switches the file list between the folder tree and a flat path list.
 
-From here you can mark files with `Space`, commit them with `c`, pull/push with `p`/`⇧P`, stash one (`s`) or all marked (`⇧S`) files, undo a file's changes with `u` (a brand-new file has no committed version, so it points you at delete instead), delete it with `d`, or add it to `.gitignore` with `i` (exact path, a derived glob, or a pattern you type yourself). `←`/`→` (or `h`/`l`) collapse and expand the folder under the cursor (`←` on a file jumps to its parent); `Enter` toggles a folder, and on a file row opens it in whatever app your OS opens that file type with. Double-clicking a row does the same. The mouse wheel scrolls whichever panel it's over.
+From here you can mark files with `Space`, commit them with `c`, pull/push with `p`/`⇧P`, stash one (`s`, which first asks for a stash name, prefilled as `<branch>: <path>`; `Enter` stashes, `Esc` cancels) or all marked (`⇧S`) files, undo a file's changes with `u` (a brand-new file has no committed version, so it points you at delete instead), delete it with `d`, or add it to `.gitignore` with `i` (exact path, a derived glob, or a pattern you type yourself). `←`/`→` (or `h`/`l`) collapse and expand the folder under the cursor (`←` on a file jumps to its parent); `Enter` toggles a folder, and on a file row opens it in whatever app your OS opens that file type with. Double-clicking a row does the same. The mouse wheel scrolls whichever panel it's over.
 
 Clicking the path in the diff panel's title copies it to the clipboard, asking first whether you want it relative to the worktree (`r`) or the full path (`f`).
 
@@ -351,12 +351,13 @@ On the worktree list:
 
 ### Undoing a commit
 
-Git has two unrelated ways to undo a commit, and picking the wrong one is expensive, so wtm asks rather than guessing. Press `u` on a commit in a worktree's log (`l`), in the commits panel of the three-panel layout, or while browsing a commit's files, and a short wizard walks you through it.
+Git has several unrelated ways to undo a commit, and picking the wrong one is expensive, so wtm asks rather than guessing. Press `u` on a commit in a worktree's log (`l`), in the commits panel of the three-panel layout, or while browsing a commit's files, and a short wizard walks you through it.
 
 The first question is which kind of undo:
 
 - **revert** adds a *new* commit that reverses the one you picked. History is untouched, so a branch you have already pushed stays safe to push. The follow-up asks whether to commit the reversal now, or leave it staged in your working tree so you can review or trim it first.
 - **reset** moves the branch back to the commit you picked and everything after it leaves the branch. This rewrites history, so a shared branch will need a force-push. The follow-up is the *keep the changes?* question: keep them as uncommitted changes (`--mixed`), keep them staged and ready to recommit as one commit (`--soft`), or discard them along with the commits (`--hard`, the only answer marked destructive).
+- **uncommit** removes the commit you picked (and any after it) but keeps all of their changes as uncommitted work in your working tree, as if you had never committed them. Like reset, it rewrites history. The first commit in the repo can't be uncommitted, since there's nothing before it.
 
 Each screen spells out what it will do before you confirm it. A reset to a commit that isn't in that branch's history is refused rather than performed, since it would move the branch sideways onto unrelated work. If undoing the commit conflicts with later work, the conflict resolver opens on it just like a conflicting merge or cherry-pick.
 
