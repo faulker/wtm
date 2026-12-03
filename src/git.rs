@@ -81,10 +81,21 @@ pub struct StatusEntry {
     pub path: String,
 }
 
+/// A `git` command for wtm's own use. `GIT_OPTIONAL_LOCKS=0` stops read-only
+/// commands like `git status` from taking `.git/index.lock` to save refreshed
+/// file stats: wtm refreshes status in the background, and that opportunistic
+/// lock would otherwise make a concurrent stash, add, or commit fail with
+/// "index.lock: File exists". Commands that really write still lock.
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd
+}
+
 /// Runs git with `args` in `dir` and returns trimmed stdout, or a GitError
 /// carrying stderr on non-zero exit.
 pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git").args(args).current_dir(dir).output()?;
+    let output = git_command().args(args).current_dir(dir).output()?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout)
             .trim_end()
@@ -111,7 +122,7 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
 /// commands like `diff --quiet` where a clean non-zero exit means "differs",
 /// not "failed". Only a failure to spawn git is surfaced as an error.
 pub fn run_predicate(dir: &Path, args: &[&str]) -> Result<bool> {
-    let output = Command::new("git").args(args).current_dir(dir).output()?;
+    let output = git_command().args(args).current_dir(dir).output()?;
     Ok(output.status.success())
 }
 
@@ -756,7 +767,7 @@ pub fn diff_file(dir: &Path, path: &str, untracked: bool) -> Result<String> {
     if untracked {
         // `--no-index` exits non-zero when the files differ, which is the
         // normal case here, so read stdout directly instead of via `run`.
-        let output = Command::new("git")
+        let output = git_command()
             .args(["diff", "--no-index", "--", "/dev/null", path])
             .current_dir(dir)
             .output()?;
@@ -1981,6 +1992,21 @@ pub fn parse_log_graph(out: &str) -> Vec<GraphLine> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// wtm's git commands must not take optional locks: a background
+    /// `git status` holding `.git/index.lock` makes a concurrent stash, add,
+    /// or commit fail with "index.lock: File exists".
+    #[test]
+    fn git_command_disables_optional_locks() {
+        let cmd = git_command();
+        let set = cmd
+            .get_envs()
+            .any(|(k, v)| k == "GIT_OPTIONAL_LOCKS" && v == Some(std::ffi::OsStr::new("0")));
+        assert!(
+            set,
+            "GIT_OPTIONAL_LOCKS=0 must be set on every wtm git command"
+        );
+    }
 
     /// Builds a throwaway git repo with a single commit on `main` and no
     /// remotes, returning its temp dir and path.
