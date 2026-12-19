@@ -64,11 +64,28 @@ jobs:
           echo "new_tag=$NEW_TAG" >> "$GITHUB_OUTPUT"
           echo "Bumping $LATEST_TAG -> $NEW_TAG ($BUMP_TYPE)"
 
+  # Run the test suite once, up front, instead of once per build target.
+  # Every build waits on it, so a failing test still blocks the release.
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build output
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
   build:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    needs: [resolve-version]
-    if: always() && (needs.resolve-version.result == 'success' || needs.resolve-version.result == 'skipped')
+    needs: [resolve-version, test]
+    if: always() && needs.test.result == 'success' && (needs.resolve-version.result == 'success' || needs.resolve-version.result == 'skipped')
     env:
       RELEASE_TAG: ${{ needs.resolve-version.outputs.new_tag || github.ref_name }}
       # Apple signing inputs. Lifted into env so the macOS-only steps can test
@@ -131,9 +148,6 @@ jobs:
             exit 1
           fi
           echo "Building ${RELEASE_TAG} (Cargo.toml version=${STAMPED})"
-
-      - name: Run tests
-        run: cargo test --target ${{ matrix.target }}
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
