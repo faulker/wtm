@@ -939,6 +939,48 @@ fn commit_paths_flag_stages_only_selected_files() {
     assert_eq!(changes[0]["path"], "other.txt");
 }
 
+/// `--paths` must be able to commit a deletion of a file that is now
+/// gitignored. `git add` refuses that already-staged path, which used to
+/// abort the whole commit.
+#[test]
+fn commit_paths_includes_staged_deletion_of_gitignored_file() {
+    let (_tmp, repo) = setup_repo();
+    let created = stdout_json(&wtm(&repo, &["create", "feat", "--json"]));
+    let wt_path = PathBuf::from(created["path"].as_str().unwrap());
+    std::fs::write(wt_path.join("noise.log"), "n\n").unwrap();
+    git(&wt_path, &["add", "noise.log"]);
+    git(&wt_path, &["commit", "-m", "add noise"]);
+    std::fs::write(wt_path.join(".gitignore"), ".env\nsetup.log\nnoise.log\n").unwrap();
+    git(&wt_path, &["add", ".gitignore"]);
+    git(&wt_path, &["commit", "-m", "ignore noise"]);
+
+    git(&wt_path, &["rm", "-f", "noise.log"]);
+    std::fs::write(wt_path.join("README.md"), "changed\n").unwrap();
+
+    let result = stdout_json(&wtm(
+        &repo,
+        &[
+            "commit",
+            "feat",
+            "-m",
+            "drop ignored noise",
+            "--paths",
+            "noise.log,README.md",
+            "--json",
+        ],
+    ));
+    assert_eq!(result["files_changed"], 2);
+
+    let status = stdout_json(&wtm(&repo, &["status", "feat", "--json"]));
+    let changes = status["changes"].as_array().unwrap();
+    assert!(
+        changes
+            .iter()
+            .all(|c| c["path"] != "noise.log" && c["path"] != "README.md"),
+        "committed paths should be clean: {changes:?}"
+    );
+}
+
 /// `--body` lands below the subject, separated by the blank line git inserts
 /// between two `-m` values. `summary` stays subject-only.
 #[test]

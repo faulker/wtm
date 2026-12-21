@@ -1412,7 +1412,7 @@ pub fn commit(
     let info = find(ctx, name)?.ok_or_else(|| not_found(ctx, name))?;
     let dir = Path::new(&info.path);
     match paths {
-        Some(paths) if !paths.is_empty() => git::stage_paths(dir, paths)?,
+        Some(paths) if !paths.is_empty() => git::stage_paths_for_commit(dir, paths)?,
         _ => git::stage_all(dir)?,
     }
     if !git::has_staged_changes(dir)? {
@@ -4594,6 +4594,51 @@ mod tests {
                 .iter()
                 .any(|f| f.path == "newdir/a.rs" && f.code.starts_with('R')),
             "commit should record a rename: {files:?}"
+        );
+    }
+
+    /// A tracked file that was added to `.gitignore` and then removed is staged
+    /// as deleted. Commit used to run `git add` on that path and fail, even
+    /// when other selected files were ready to go in.
+    #[test]
+    fn commit_includes_a_staged_deletion_of_a_gitignored_file() {
+        let (_tmp, ctx) = temp_ctx();
+        let name = list(&ctx)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.is_main)
+            .unwrap()
+            .name;
+        std::fs::write(ctx.repo_root.join("noise.log"), "n\n").unwrap();
+        std::fs::write(ctx.repo_root.join("keep.txt"), "k\n").unwrap();
+        git(&ctx.repo_root, &["add", "noise.log", "keep.txt"]);
+        git(&ctx.repo_root, &["commit", "-m", "add files"]);
+        std::fs::write(ctx.repo_root.join(".gitignore"), "noise.log\n").unwrap();
+        git(&ctx.repo_root, &["add", ".gitignore"]);
+        git(&ctx.repo_root, &["commit", "-m", "ignore noise"]);
+
+        git(&ctx.repo_root, &["rm", "-f", "noise.log"]);
+        std::fs::write(ctx.repo_root.join("keep.txt"), "changed\n").unwrap();
+
+        let result = commit(
+            &ctx,
+            &name,
+            "drop ignored noise",
+            None,
+            Some(&["noise.log".to_string(), "keep.txt".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(result.files_changed, 2);
+        let files = commit_files(&ctx, &name, &result.hash).unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|f| f.path == "noise.log" && f.code.starts_with('D')),
+            "ignored file should be committed as deleted: {files:?}"
+        );
+        assert!(
+            files.iter().any(|f| f.path == "keep.txt"),
+            "the other selected file should still commit: {files:?}"
         );
     }
 

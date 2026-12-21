@@ -302,13 +302,35 @@ fn own_commit_flags(ctx: &Ctx, branch: Option<&str>, lines: &[GraphLine]) -> Vec
 }
 
 /// Identity of a three-panel commits-panel load, used to drop stale background
-/// results when the selection, branch, or log mode has since changed.
+/// results when the selection, branch, tip, or log mode has since changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommitsLoadKey {
     name: String,
     branch: String,
     from_branch: bool,
     log_mode: LogMode,
+    /// Full hash of the commit the log is drawn from. A pull, update, or
+    /// commit moves this while name/branch stay the same, so it has to be
+    /// part of the key or the panel would keep showing the old history.
+    tip: String,
+}
+
+/// Full hash of the commit the three-panel log is drawn from: the branch tip
+/// when attached, otherwise HEAD in that worktree. `None` when git cannot
+/// resolve it, which forces a reload rather than trusting a stale panel.
+fn commits_panel_tip(ctx: &Ctx, branch: &str, from_branch: bool, path: &str) -> Option<String> {
+    if from_branch {
+        git::rev_parse(&ctx.repo_root, branch).ok()
+    } else {
+        git::rev_parse(Path::new(path), "HEAD").ok()
+    }
+}
+
+/// True when two commit hashes name the same object. Log rows use either a
+/// short or a full hash depending on the path that loaded them, so a prefix
+/// match is the comparison that works for both.
+fn hashes_match(a: &str, b: &str) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
 }
 
 type CommitsPending = Option<(
@@ -1560,6 +1582,9 @@ pub struct WorktreeCommitsPanel {
     pub branch: String,
     /// True when `branch` is a real branch ref; false for detached HEAD.
     pub from_branch: bool,
+    /// Full hash of the commit this list was loaded from. Compared on refresh
+    /// so a pull or update of the same branch reloads the rows.
+    pub tip: String,
     pub lines: Vec<GraphLine>,
     /// Parallel with `lines`: true where the row's commit is the branch's own
     /// work rather than history inherited from its base. See `own_commit_flags`.
@@ -7509,6 +7534,8 @@ impl App {
     /// Shows the branch commit list in the three-panel bottom area when the
     /// current changes pane is empty, or clears it when there are uncommitted
     /// files again. Reuses `commit_log_lines` (same path as `View::BranchCommits`).
+    /// A panel already showing this worktree is kept only while the branch tip
+    /// is unchanged, so a pull, update, or commit reloads the rows.
     fn sync_worktree_commits_panel(&mut self) {
         if self.resolver.is_some() {
             self.worktree_commits = None;
@@ -7533,10 +7560,12 @@ impl App {
         let name = wt.name.clone();
         let from_branch = wt.branch.is_some();
         let branch = wt.branch.clone().unwrap_or_else(|| name.clone());
+        let tip = commits_panel_tip(&self.ctx, &branch, from_branch, &wt.path);
         if let Some(panel) = &self.worktree_commits
             && panel.name == name
             && panel.branch == branch
             && panel.from_branch == from_branch
+            && tip.as_ref().is_some_and(|t| t == &panel.tip)
         {
             return;
         }
@@ -7546,11 +7575,19 @@ impl App {
     /// Loads commit rows for the three-panel clean-worktree panel off-thread so
     /// selection changes never block on `git log --graph`.
     fn load_worktree_commits_panel(&mut self, name: String, branch: String, from_branch: bool) {
+        let path = self
+            .worktrees
+            .iter()
+            .find(|w| w.name == name)
+            .map(|w| w.path.clone())
+            .unwrap_or_default();
+        let tip = commits_panel_tip(&self.ctx, &branch, from_branch, &path).unwrap_or_default();
         let key = CommitsLoadKey {
             name,
             branch,
             from_branch,
             log_mode: self.log_mode,
+            tip,
         };
         if self
             .commits_pending
@@ -7597,32 +7634,61 @@ impl App {
             return;
         };
         self.commits_pending = None;
-        // Selection or mode moved while the thread ran.
+        // Selection, tip, or mode moved while the thread ran.
+        let wt = self.worktrees.iter().find(|w| w.name == self.changes.name);
+        let from_branch = wt.is_some_and(|w| w.branch.is_some());
+        let branch = wt
+            .and_then(|w| w.branch.clone())
+            .unwrap_or_else(|| self.changes.name.clone());
+        let path = wt.map(|w| w.path.as_str()).unwrap_or("");
         let current = CommitsLoadKey {
             name: self.changes.name.clone(),
-            branch: self
-                .worktrees
-                .iter()
-                .find(|w| w.name == self.changes.name)
-                .and_then(|w| w.branch.clone())
-                .unwrap_or_else(|| self.changes.name.clone()),
-            from_branch: self
-                .worktrees
-                .iter()
-                .find(|w| w.name == self.changes.name)
-                .is_some_and(|w| w.branch.is_some()),
+            branch: branch.clone(),
+            from_branch,
             log_mode: self.log_mode,
+            tip: commits_panel_tip(&self.ctx, &branch, from_branch, path).unwrap_or_default(),
         };
         if key != current || !self.changes.files.is_empty() || !self.three_panel {
+            // The tip moved under an in-flight load for this same worktree:
+            // start again so the panel does not stay on the pre-pull history.
+            if self.three_panel
+                && self.changes.files.is_empty()
+                && key.name == current.name
+                && key.branch == current.branch
+                && key.from_branch == current.from_branch
+                && key.log_mode == current.log_mode
+                && key.tip != current.tip
+            {
+                self.load_worktree_commits_panel(current.name, current.branch, current.from_branch);
+            }
             return;
         }
         match result {
             Ok((lines, own)) => {
-                let selected = first_commit_row(&lines);
+                // Same worktree reload (pull, update, commit): keep the cursor
+                // on the commit it was on when that commit is still in the list.
+                let selected = self
+                    .worktree_commits
+                    .as_ref()
+                    .filter(|p| p.name == key.name && p.branch == key.branch)
+                    .and_then(|p| {
+                        let hash = p
+                            .lines
+                            .get(p.selected)
+                            .and_then(|l| l.entry.as_ref())
+                            .map(|e| e.hash.as_str())?;
+                        lines.iter().position(|l| {
+                            l.entry
+                                .as_ref()
+                                .is_some_and(|e| hashes_match(&e.hash, hash))
+                        })
+                    })
+                    .unwrap_or_else(|| first_commit_row(&lines));
                 self.worktree_commits = Some(WorktreeCommitsPanel {
                     name: key.name,
                     branch: key.branch,
                     from_branch: key.from_branch,
+                    tip: key.tip,
                     lines,
                     own,
                     selected,
@@ -18512,6 +18578,7 @@ mod tests {
             name: app.worktrees[app.selected].name.clone(),
             branch: "feature/login".to_string(),
             from_branch: true,
+            tip: String::new(),
             lines: Vec::new(),
             own: Vec::new(),
             selected: 0,
@@ -19533,6 +19600,72 @@ mod tests {
             before,
             "q must not reload the commit list"
         );
+    }
+
+    /// Pulling or updating the default branch moves HEAD while the three-panel
+    /// commits list is still showing that same worktree. The list has to pick
+    /// up the new commits; matching name/branch is not enough to skip a reload.
+    #[test]
+    fn three_panel_commits_reload_after_pull_or_update_of_default_branch() {
+        for key in ['p', 'u'] {
+            let (tmp, mut app) = three_panel_clean_app();
+            let root = app.ctx.repo_root.clone();
+            let bare = tmp.path().join("origin.git");
+            git(
+                tmp.path(),
+                &["init", "--bare", "-b", "main", bare.to_str().unwrap()],
+            );
+            git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            git(&root, &["push", "-u", "origin", "main"]);
+
+            let clone = tmp.path().join("clone");
+            git(
+                tmp.path(),
+                &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+            );
+            git(&clone, &["config", "user.email", "t@e.st"]);
+            git(&clone, &["config", "user.name", "t"]);
+            git(&clone, &["commit", "--allow-empty", "-m", "remote-work"]);
+            git(&clone, &["push", "origin", "main"]);
+
+            let subjects_before: Vec<String> = app
+                .worktree_commits
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .filter_map(|l| l.entry.as_ref().map(|e| e.subject.clone()))
+                .collect();
+            assert!(
+                !subjects_before.iter().any(|s| s == "remote-work"),
+                "panel starts without the upstream commit: {subjects_before:?}"
+            );
+
+            press(&mut app, KeyCode::Char(key));
+            settle(&mut app);
+            assert!(app.error.is_none(), "{key}: {:?}", app.error);
+            // The next frame reloads the preview after `refresh()`, and the
+            // 1s status poll re-reads the still-clean worktree. Either path
+            // must refresh the commit list.
+            render_app(&mut app, 100, 30);
+            settle_preview(&mut app);
+            app.refresh_diff();
+            settle_status_refresh(&mut app);
+            settle_commits(&mut app);
+
+            let subjects: Vec<String> = app
+                .worktree_commits
+                .as_ref()
+                .expect("clean default branch still shows commits")
+                .lines
+                .iter()
+                .filter_map(|l| l.entry.as_ref().map(|e| e.subject.clone()))
+                .collect();
+            assert!(
+                subjects.iter().any(|s| s == "remote-work"),
+                "{key} of main must refresh the commit list, got {subjects:?}"
+            );
+        }
     }
 
     /// Opening the Stash tab starts a background list load so Tab cycling never

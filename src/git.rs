@@ -913,6 +913,35 @@ pub fn stage_paths(dir: &Path, paths: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// True when `path` already has staged changes and the working tree matches
+/// the index. `git add` is a no-op or a hard failure in that state: a staged
+/// deletion is gone from both the index and the disk, and a `git rm --cached`
+/// leftover that is now gitignored cannot be added back without `-f`.
+fn path_fully_staged(dir: &Path, path: &str) -> Result<bool> {
+    let staged = !run_predicate(dir, &["diff", "--cached", "--quiet", "--", path])?;
+    if !staged {
+        return Ok(false);
+    }
+    let unstaged = !run_predicate(dir, &["diff", "--quiet", "--", path])?;
+    Ok(!unstaged)
+}
+
+/// Stages `paths` for a commit. Paths that are already fully staged are left
+/// alone so a selected deletion can be committed after the file was ignored
+/// or removed with `git rm`. Everything else still goes through `git add`.
+pub fn stage_paths_for_commit(dir: &Path, paths: &[String]) -> Result<()> {
+    let mut needs_add = Vec::new();
+    for path in paths {
+        if !path_fully_staged(dir, path)? {
+            needs_add.push(path.clone());
+        }
+    }
+    if !needs_add.is_empty() {
+        stage_paths(dir, &needs_add)?;
+    }
+    Ok(())
+}
+
 /// True when the index holds staged changes ready to commit.
 pub fn has_staged_changes(dir: &Path) -> Result<bool> {
     // `diff --cached --quiet` exits non-zero precisely when something is staged.
@@ -2496,6 +2525,83 @@ mod tests {
             "arrow string must not be used as a path: {entries:?}"
         );
         stage_paths(&repo, &["newdir/a.rs".into()]).unwrap();
+    }
+
+    /// A file that was tracked, then ignored, then removed with `git rm` is
+    /// already staged as deleted. `git add` refuses that path, so commit
+    /// staging has to leave it in the index as-is.
+    #[test]
+    fn stage_paths_for_commit_keeps_a_staged_deletion_of_an_ignored_file() {
+        let (_tmp, repo) = temp_repo();
+        std::fs::write(repo.join("noise.log"), "n\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), "k\n").unwrap();
+        run(&repo, &["add", "noise.log", "keep.txt"]).unwrap();
+        run(&repo, &["commit", "-m", "add files"]).unwrap();
+        std::fs::write(repo.join(".gitignore"), "noise.log\n").unwrap();
+        run(&repo, &["add", ".gitignore"]).unwrap();
+        run(&repo, &["commit", "-m", "ignore noise"]).unwrap();
+
+        run(&repo, &["rm", "-f", "noise.log"]).unwrap();
+        std::fs::write(repo.join("keep.txt"), "changed\n").unwrap();
+
+        // Plain `git add` is what used to break the commit.
+        assert!(stage_paths(&repo, &["noise.log".into(), "keep.txt".into()]).is_err());
+
+        stage_paths_for_commit(&repo, &["noise.log".into(), "keep.txt".into()]).unwrap();
+        let staged = run(&repo, &["diff", "--cached", "--name-only"]).unwrap();
+        assert!(staged.lines().any(|p| p == "noise.log"), "{staged}");
+        assert!(staged.lines().any(|p| p == "keep.txt"), "{staged}");
+    }
+
+    /// `git rm --cached` of a now-ignored file leaves the bytes on disk. Commit
+    /// staging must keep the deletion staged instead of trying to add the
+    /// ignored leftover back.
+    #[test]
+    fn stage_paths_for_commit_keeps_rm_cached_of_an_ignored_file() {
+        let (_tmp, repo) = temp_repo();
+        std::fs::write(repo.join("noise.log"), "n\n").unwrap();
+        run(&repo, &["add", "noise.log"]).unwrap();
+        run(&repo, &["commit", "-m", "add noise"]).unwrap();
+        std::fs::write(repo.join(".gitignore"), "noise.log\n").unwrap();
+        run(&repo, &["add", ".gitignore"]).unwrap();
+        run(&repo, &["commit", "-m", "ignore noise"]).unwrap();
+
+        run(&repo, &["rm", "--cached", "noise.log"]).unwrap();
+        assert!(repo.join("noise.log").exists());
+        assert!(stage_paths(&repo, &["noise.log".into()]).is_err());
+
+        stage_paths_for_commit(&repo, &["noise.log".into()]).unwrap();
+        let staged = run(&repo, &["diff", "--cached", "--name-status"]).unwrap();
+        assert!(
+            staged
+                .lines()
+                .any(|l| l.starts_with('D') && l.contains("noise.log")),
+            "{staged}"
+        );
+        assert!(repo.join("noise.log").exists());
+    }
+
+    /// An unstaged deletion of a tracked, gitignored file still needs `git add`
+    /// so the removal lands in the index before commit.
+    #[test]
+    fn stage_paths_for_commit_stages_an_unstaged_deletion() {
+        let (_tmp, repo) = temp_repo();
+        std::fs::write(repo.join("noise.log"), "n\n").unwrap();
+        run(&repo, &["add", "noise.log"]).unwrap();
+        run(&repo, &["commit", "-m", "add noise"]).unwrap();
+        std::fs::write(repo.join(".gitignore"), "noise.log\n").unwrap();
+        run(&repo, &["add", ".gitignore"]).unwrap();
+        run(&repo, &["commit", "-m", "ignore noise"]).unwrap();
+
+        std::fs::remove_file(repo.join("noise.log")).unwrap();
+        stage_paths_for_commit(&repo, &["noise.log".into()]).unwrap();
+        let status = status(&repo).unwrap();
+        assert!(
+            status
+                .iter()
+                .any(|e| e.path == "noise.log" && e.code.starts_with('D')),
+            "expected staged deletion, got {status:?}"
+        );
     }
 
     #[test]
